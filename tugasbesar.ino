@@ -1,23 +1,44 @@
-// Simulasi deteksi gempa: MPU9265 (accelerometer) -> TFT ST7735 1,8"
-// Wiring sama dengan diagram sebelumnya: SCK 18, SDA/MOSI 23, A0/DC 16 | I2C SDA 21, SCL 22
-// Library: Adafruit GFX Library + Adafruit ST7735 and ST7789 Library
-// Buzzer aktif: kaki + ke GPIO12, kaki - ke GND
+// Smart Komplek: deteksi gempa (MPU9265) + TFT ST7735 + RFID RC522 + servo gerbang + 3 button
+// Board: ESP32 DevKit biasa
+//
+// Wiring TFT   : SCK 18, SDA/MOSI 23, A0/DC 16, RST 17, CS 5
+// Wiring MPU   : SDA 21, SCL 22
+// Wiring RC522 : SS 4, RST 27, SCK 18, MOSI 23, MISO 19 (3.3V, jangan 5V)
+// Servo        : sinyal GPIO13, merah 5V, coklat GND
+// Buzzer aktif : + ke GPIO12, - ke GND (kalau ESP32 gagal boot pindah ke GPIO25)
+// Button       : BTN1 GPIO32, BTN2 GPIO33, BTN3 GPIO26, kaki satunya ke GND
+//
+// Library: Adafruit GFX, Adafruit ST7735 and ST7789, MFRC522, ESP32Servo
 // Catatan: ini simulasi buat belajar, bukan alat peringatan gempa sungguhan.
 
 #include <Wire.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
+#include <MFRC522.h>
+#include <ESP32Servo.h>
 
-#define TFT_CS  5   // kalau layar gelap/putih, colok CS ke GPIO5 lalu ganti jadi 5
+#define TFT_CS  5
 #define TFT_DC  16
 #define TFT_RST 17
 #define SDA_PIN 21
 #define SCL_PIN 22
 #define MPU_ADDR 0x68
 
-#define BUZZER_PIN 12   // GPIO12 pin strapping, kalau ESP32 gagal boot pindah ke GPIO25
-#define BEEP_MS    150  // lama nyala dan mati saat bunyi putus-putus
+#define BUZZER_PIN 25
+#define BEEP_MS    150
+
+#define RFID_SS   4
+#define RFID_RST  27
+#define SERVO_PIN 13
+
+#define BTN1 32
+#define BTN2 33
+#define BTN3 26
+
+#define SERVO_TUTUP     0      // sudut gerbang tertutup, setel sesuai miniatur
+#define SERVO_BUKA      90     // sudut gerbang terbuka
+#define GERBANG_BUKA_MS 3000   // gerbang menahan buka selama 3 detik
 
 // ambang simpangan dari kondisi diam (satuan g), setel sambil nguji
 #define TH_RINGAN 0.05
@@ -29,11 +50,29 @@
 #define TENANG_KELUAR  20    // 20 jendela tenang (2 detik) baru status gempa padam
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
+MFRC522 rfid(RFID_SS, RFID_RST);
+Servo servoGerbang;
 
 enum Status { S_AMAN, S_GETAR, S_SEDANG, S_KUAT };
 int tampilan = -1;
 uint16_t bgSekarang = ST77XX_BLACK;
 float dasar = 1.0;   // besar tarikan saat diam, diukur waktu kalibrasi
+
+// isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
+const byte KARTU_OK[][4] = {
+  {0xDE, 0xAD, 0xBE, 0xEF},
+  {0x12, 0x34, 0x56, 0x78}
+};
+const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
+
+bool gerbangBuka = false;
+bool modeGempa = false;          // dipakai buat buka gerbang otomatis saat gempa
+uint32_t gerbangTutupAt = 0;
+uint32_t tolakSampai = 0;
+int gateTampil = -1;             // 0 tutup, 1 buka, 2 ditolak
+
+bool mute = false;
+uint32_t simSampai = 0;          // simulasi gempa aktif sampai waktu ini
 
 // ---------- I2C ----------
 
@@ -72,6 +111,7 @@ bool bacaG(float &g) {
 void gambar(int s) {
   if (s == tampilan) return;
   tampilan = s;
+  gateTampil = -1;   // tulisan gerbang digambar ulang setelah layar berganti
   const char *nama[] = {"AMAN", "GETARAN RINGAN", "GEMPA SEDANG", "GEMPA KUAT"};
   Serial.printf("Status: %s\n", nama[s]);
 
@@ -100,14 +140,117 @@ void gambar(int s) {
   }
 }
 
+void gambarGerbang(int st) {
+  if (st == gateTampil) return;
+  gateTampil = st;
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_WHITE, bgSekarang);
+  tft.setCursor(20, 98);
+  if (st == 1)      tft.print("Gerbang: BUKA    ");
+  else if (st == 2) tft.print("Kartu ditolak   ");
+  else              tft.print("Gerbang: TUTUP  ");
+}
+
 // ---------- buzzer ----------
 
 int modeBuzzer = 0;   // 0 mati, 1 putus-putus, 2 bunyi terus
 
 void updateBuzzer() {
-  if (modeBuzzer == 0)      digitalWrite(BUZZER_PIN, LOW);
-  else if (modeBuzzer == 2) digitalWrite(BUZZER_PIN, HIGH);
-  else                      digitalWrite(BUZZER_PIN, ((millis() / BEEP_MS) % 2) ? LOW : HIGH);
+  if (mute || modeBuzzer == 0) digitalWrite(BUZZER_PIN, LOW);
+  else if (modeBuzzer == 2)    digitalWrite(BUZZER_PIN, HIGH);
+  else                         digitalWrite(BUZZER_PIN, ((millis() / BEEP_MS) % 2) ? LOW : HIGH);
+}
+
+// ---------- RFID & gerbang ----------
+
+void bukaGerbang() {
+  servoGerbang.write(SERVO_BUKA);
+  gerbangBuka = true;
+  Serial.println("Gerbang: BUKA");
+}
+
+void tutupGerbang() {
+  servoGerbang.write(SERVO_TUTUP);
+  gerbangBuka = false;
+  Serial.println("Gerbang: TUTUP");
+}
+
+bool kartuValid() {
+  if (rfid.uid.size != 4) return false;
+  for (int k = 0; k < JML_KARTU; k++) {
+    bool cocok = true;
+    for (int i = 0; i < 4; i++) {
+      if (rfid.uid.uidByte[i] != KARTU_OK[k][i]) { cocok = false; break; }
+    }
+    if (cocok) return true;
+  }
+  return false;
+}
+
+void cekKartu() {
+  static uint32_t tBaca = 0;
+  if (millis() - tBaca < 150) return;   // cukup 6-7 kali per detik
+  tBaca = millis();
+
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  Serial.print("UID:");
+  for (byte i = 0; i < rfid.uid.size; i++) Serial.printf(" %02X", rfid.uid.uidByte[i]);
+  Serial.println();
+
+  if (kartuValid()) {
+    if (!gerbangBuka) bukaGerbang();
+    gerbangTutupAt = millis() + GERBANG_BUKA_MS;
+  } else {
+    tolakSampai = millis() + 1500;
+    Serial.println("Kartu tidak dikenal");
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
+
+void updateGerbang() {
+  // saat gempa, gerbang dipaksa buka buat evakuasi
+  if (modeGempa) {
+    if (!gerbangBuka) bukaGerbang();
+    gerbangTutupAt = millis() + GERBANG_BUKA_MS;
+  }
+
+  if (gerbangBuka && (int32_t)(millis() - gerbangTutupAt) >= 0) tutupGerbang();
+
+  if (millis() < tolakSampai) gambarGerbang(2);
+  else                        gambarGerbang(gerbangBuka ? 1 : 0);
+}
+
+// ---------- button ----------
+
+bool tekan(int pin, int idx) {
+  static bool lama[3] = {HIGH, HIGH, HIGH};
+  static uint32_t t[3] = {0, 0, 0};
+  bool now = digitalRead(pin);
+  if (now != lama[idx] && millis() - t[idx] > 50) {
+    t[idx] = millis();
+    lama[idx] = now;
+    return now == LOW;   // true cuma saat baru ditekan
+  }
+  return false;
+}
+
+void cekButton() {
+  if (tekan(BTN1, 0)) {   // gerbang manual
+    if (gerbangBuka) tutupGerbang();
+    else { bukaGerbang(); gerbangTutupAt = millis() + GERBANG_BUKA_MS; }
+  }
+  if (tekan(BTN2, 1)) {   // mute buzzer
+    mute = !mute;
+    Serial.printf("Buzzer %s\n", mute ? "MUTE" : "AKTIF");
+  }
+  if (tekan(BTN3, 2)) {   // simulasi gempa 5 detik
+    simSampai = millis() + 5000;
+    Serial.println("Simulasi gempa 5 detik");
+  }
 }
 
 // ---------- setup & loop ----------
@@ -116,11 +259,21 @@ void setup() {
   Serial.begin(115200);
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
+  pinMode(BTN1, INPUT_PULLUP);
+  pinMode(BTN2, INPUT_PULLUP);
+  pinMode(BTN3, INPUT_PULLUP);
 
   tft.initR(INITR_BLACKTAB);   // kalau warna aneh, coba INITR_GREENTAB
   tft.setRotation(1);
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
+
+  rfid.PCD_Init();
+
+  ESP32PWM::allocateTimer(0);
+  servoGerbang.setPeriodHertz(50);
+  servoGerbang.attach(SERVO_PIN, 500, 2400);
+  servoGerbang.write(SERVO_TUTUP);
 
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(400000);
@@ -162,7 +315,7 @@ void setup() {
 
 void loop() {
   static uint32_t tJendela = millis(), tUI = 0;
-  static float puncak = 0, terakhir = 0;4
+  static float puncak = 0, terakhir = 0;
   static int hit = 0, tenang = 0, levelMax = 0;
   static bool gempa = false;
   static uint32_t getarSampai = 0;   // getaran ringan dianggap masih berlangsung sampai waktu ini
@@ -170,6 +323,9 @@ void loop() {
   static int gN = 0, diam = 0;
 
   updateBuzzer();
+  cekKartu();
+  updateGerbang();
+  cekButton();
 
   float g;
   if (!bacaG(g)) { delay(50); return; }
@@ -213,12 +369,16 @@ void loop() {
       }
     }
 
+    bool sim = millis() < simSampai;
     bool getar = millis() < getarSampai;
-    if (gempa) gambar(levelMax >= 3 ? S_KUAT : S_SEDANG);
-    else       gambar(getar ? S_GETAR : S_AMAN);
+    bool gempaAktif = gempa || sim;
+    modeGempa = gempaAktif;
+
+    if (gempaAktif) gambar((sim || levelMax >= 3) ? S_KUAT : S_SEDANG);
+    else            gambar(getar ? S_GETAR : S_AMAN);
 
     // buzzer: gempa = bunyi terus, getaran = putus-putus, tenang = mati
-    modeBuzzer = gempa ? 2 : (getar ? 1 : 0);
+    modeBuzzer = gempaAktif ? 2 : (getar ? 1 : 0);
   }
 
   // angka simpangan, diperbarui tiap 200 ms biar layar nggak berat

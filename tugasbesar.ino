@@ -1,11 +1,11 @@
-// Smart Komplek: deteksi gempa (MPU9265) + TFT ST7735 + RFID RC522 + servo gerbang + 3 button
+// Smart Komplek v2: deteksi gempa (MPU9265) + TFT ST7735 + RFID RC522 + servo gerbang + 3 button
 // Board: ESP32 DevKit biasa
 //
-// Wiring TFT   : SCK 18, SDA/MOSI 23, A0/DC 16, RST 17, CS 5
-// Wiring MPU   : SDA 21, SCL 22
-// Wiring RC522 : SS 4, RST 27, SCK 18, MOSI 23, MISO 19 (3.3V, jangan 5V)
-// Servo        : sinyal GPIO13, merah 5V, coklat GND
-// Buzzer aktif : + ke GPIO12, - ke GND (kalau ESP32 gagal boot pindah ke GPIO25)
+// Wiring TFT   : VCC 3V3, GND, CS 5, RST 17, A0/DC 16, SDA/MOSI 23, SCK 18, LED 3V3
+// Wiring MPU   : SDA 21, SCL 22, AD0 ke GND
+// Wiring RC522 : SDA(SS) 4, RST 27, SCK 18, MOSI 23, MISO 19, 3.3V, GND
+// Servo        : sinyal GPIO13, merah 5V, coklat GND (GND harus nyambung ke GND ESP32)
+// Buzzer aktif : + ke GPIO25, - ke GND  (dipindah dari GPIO12 biar boot aman)
 // Button       : BTN1 GPIO32, BTN2 GPIO33, BTN3 GPIO26, kaki satunya ke GND
 //
 // Library: Adafruit GFX, Adafruit ST7735 and ST7789, MFRC522, ESP32Servo
@@ -17,13 +17,23 @@
 #include <Adafruit_ST7735.h>
 #include <MFRC522.h>
 #include <ESP32Servo.h>
+#include "esp_system.h"
 
+// ---------- saklar debug, ganti 1 atau 0 lalu upload ulang ----------
+#define PAKAI_RFID  1
+#define PAKAI_SERVO 1
+
+// ---------- pin ----------
 #define TFT_CS  5
 #define TFT_DC  16
 #define TFT_RST 17
 #define SDA_PIN 21
 #define SCL_PIN 22
 #define MPU_ADDR 0x68
+
+#define SPI_SCK  18
+#define SPI_MISO 19
+#define SPI_MOSI 23
 
 #define BUZZER_PIN 25
 #define BEEP_MS    150
@@ -60,8 +70,8 @@ float dasar = 1.0;   // besar tarikan saat diam, diukur waktu kalibrasi
 
 // isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
 const byte KARTU_OK[][4] = {
-  {0xDE, 0xAD, 0xBE, 0xEF},
-  {0x12, 0x34, 0x56, 0x78}
+  {0x23, 0xE0, 0x51, 0x07},
+  {0xFA, 0xFA, 0x91, 0xD5}
 };
 const int JML_KARTU = sizeof(KARTU_OK) / sizeof(KARTU_OK[0]);
 
@@ -73,6 +83,22 @@ int gateTampil = -1;             // 0 tutup, 1 buka, 2 ditolak
 
 bool mute = false;
 uint32_t simSampai = 0;          // simulasi gempa aktif sampai waktu ini
+
+// ---------- diagnosa reset ----------
+
+const char *alasanReset() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "power on normal";
+    case ESP_RST_SW:        return "restart software";
+    case ESP_RST_PANIC:     return "CRASH (panic)";
+    case ESP_RST_INT_WDT:   return "watchdog interrupt";
+    case ESP_RST_TASK_WDT:  return "watchdog task";
+    case ESP_RST_WDT:       return "watchdog lain";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT (daya drop)";
+    case ESP_RST_DEEPSLEEP: return "bangun deep sleep";
+    default:                return "tidak diketahui";
+  }
+}
 
 // ---------- I2C ----------
 
@@ -164,17 +190,22 @@ void updateBuzzer() {
 // ---------- RFID & gerbang ----------
 
 void bukaGerbang() {
+#if PAKAI_SERVO
   servoGerbang.write(SERVO_BUKA);
+#endif
   gerbangBuka = true;
   Serial.println("Gerbang: BUKA");
 }
 
 void tutupGerbang() {
+#if PAKAI_SERVO
   servoGerbang.write(SERVO_TUTUP);
+#endif
   gerbangBuka = false;
   Serial.println("Gerbang: TUTUP");
 }
 
+#if PAKAI_RFID
 bool kartuValid() {
   if (rfid.uid.size != 4) return false;
   for (int k = 0; k < JML_KARTU; k++) {
@@ -210,9 +241,10 @@ void cekKartu() {
   rfid.PICC_HaltA();
   rfid.PCD_StopCrypto1();
 }
+#endif
 
 void updateGerbang() {
-  // saat gempa, gerbang dipaksa buka buat evakuasi
+  // saat gempa, gerbang dipaksa buka buat evakuasi (hapus blok ini kalau tidak mau)
   if (modeGempa) {
     if (!gerbangBuka) bukaGerbang();
     gerbangTutupAt = millis() + GERBANG_BUKA_MS;
@@ -257,6 +289,16 @@ void cekButton() {
 
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.println("=== BOOT ===");
+  Serial.printf("Alasan reset: %s\n", alasanReset());
+
+  // kunci dua chip SPI dulu supaya tidak saling nyaut
+  pinMode(TFT_CS, OUTPUT);   digitalWrite(TFT_CS, HIGH);
+  pinMode(RFID_SS, OUTPUT);  digitalWrite(RFID_SS, HIGH);
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
+
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
   pinMode(BTN1, INPUT_PULLUP);
@@ -267,13 +309,22 @@ void setup() {
   tft.setRotation(1);
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  tft.setTextSize(1);
+  tft.setCursor(4, 4);
+  tft.print("Reset: ");
+  tft.print(alasanReset());
+  Serial.println("TFT siap");
 
+#if PAKAI_RFID
   rfid.PCD_Init();
-
-  ESP32PWM::allocateTimer(0);
-  servoGerbang.setPeriodHertz(50);
-  servoGerbang.attach(SERVO_PIN, 500, 2400);
-  servoGerbang.write(SERVO_TUTUP);
+  byte v = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  Serial.printf("RC522 versi: 0x%02X (normal 0x91 atau 0x92)\n", v);
+  tft.setCursor(4, 20);
+  tft.printf("RC522: 0x%02X", v);
+#else
+  Serial.println("RFID dimatikan lewat PAKAI_RFID");
+#endif
 
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(400000);
@@ -281,13 +332,15 @@ void setup() {
   delay(100);
 
   uint8_t who = baca1(0x75);
+  Serial.printf("MPU WHO_AM_I: 0x%02X\n", who);
   if (who == 0x00 || who == 0xFF) {
     tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-    tft.setTextSize(1);
-    tft.setCursor(0, 0);
+    tft.setCursor(4, 36);
     tft.print("MPU tidak terdeteksi");
     while (true) delay(1000);
   }
+  delay(2000);   // waktu buat baca info boot di layar
+  tft.fillScreen(ST77XX_BLACK);
 
   tulis(0x1C, 0x08);   // accel +-4 g, cukup buat guncangan keras
   tulis(0x1A, 0x03);   // filter bawaan chip
@@ -311,6 +364,18 @@ void setup() {
   digitalWrite(BUZZER_PIN, HIGH);   // bip sekali tanda siap sekaligus tes buzzer
   delay(150);
   digitalWrite(BUZZER_PIN, LOW);
+
+#if PAKAI_SERVO
+  // servo dinyalakan paling akhir supaya lonjakan arusnya tidak ganggu boot
+  ESP32PWM::allocateTimer(0);
+  servoGerbang.setPeriodHertz(50);
+  servoGerbang.attach(SERVO_PIN, 500, 2400);
+  servoGerbang.write(SERVO_TUTUP);
+  Serial.println("Servo siap");
+#else
+  Serial.println("Servo dimatikan lewat PAKAI_SERVO");
+#endif
+  Serial.println("=== SIAP ===");
 }
 
 void loop() {
@@ -323,7 +388,9 @@ void loop() {
   static int gN = 0, diam = 0;
 
   updateBuzzer();
+#if PAKAI_RFID
   cekKartu();
+#endif
   updateGerbang();
   cekButton();
 

@@ -1,11 +1,11 @@
-// Smart Komplek v2: deteksi gempa (MPU9265) + TFT ST7735 + RFID RC522 + servo gerbang + 3 button
+// Smart Komplek v3: deteksi gempa (MPU9265) + TFT ST7735 portrait + RFID RC522 + servo gerbang + 3 button
 // Board: ESP32 DevKit biasa
 //
 // Wiring TFT   : VCC 3V3, GND, CS 5, RST 17, A0/DC 16, SDA/MOSI 23, SCK 18, LED 3V3
 // Wiring MPU   : SDA 21, SCL 22, AD0 ke GND
 // Wiring RC522 : SDA(SS) 4, RST 27, SCK 18, MOSI 23, MISO 19, 3.3V, GND
 // Servo        : sinyal GPIO13, merah 5V, coklat GND (GND harus nyambung ke GND ESP32)
-// Buzzer aktif : + ke GPIO25, - ke GND  (dipindah dari GPIO12 biar boot aman)
+// Buzzer aktif : + ke GPIO12, - ke GND (kalau ESP32 gagal boot pindah ke GPIO25)
 // Button       : BTN1 GPIO32, BTN2 GPIO33, BTN3 GPIO26, kaki satunya ke GND
 //
 // Library: Adafruit GFX, Adafruit ST7735 and ST7789, MFRC522, ESP32Servo
@@ -35,7 +35,7 @@
 #define SPI_MISO 19
 #define SPI_MOSI 23
 
-#define BUZZER_PIN 25
+#define BUZZER_PIN 12
 #define BEEP_MS    150
 
 #define RFID_SS   4
@@ -49,6 +49,8 @@
 #define SERVO_TUTUP     0      // sudut gerbang tertutup, setel sesuai miniatur
 #define SERVO_BUKA      90     // sudut gerbang terbuka
 #define GERBANG_BUKA_MS 3000   // gerbang menahan buka selama 3 detik
+
+#define LEBAR_LAYAR 128        // portrait: 128 lebar x 160 tinggi
 
 // ambang simpangan dari kondisi diam (satuan g), setel sambil nguji
 #define TH_RINGAN 0.05
@@ -67,6 +69,14 @@ enum Status { S_AMAN, S_GETAR, S_SEDANG, S_KUAT };
 int tampilan = -1;
 uint16_t bgSekarang = ST77XX_BLACK;
 float dasar = 1.0;   // besar tarikan saat diam, diukur waktu kalibrasi
+
+// data terbaru dari MPU, diisi oleh bacaG()
+float ax = 0, ay = 0, az = 0;      // percepatan per sumbu (g)
+float gx = 0, gy = 0, gz = 0;      // kecepatan sudut per sumbu (derajat per detik)
+float suhuC = 0;                   // suhu chip MPU (bukan suhu ruangan)
+float gTotal = 0;                  // besar total percepatan (g)
+
+uint32_t tUI = 0;                  // waktu terakhir angka di layar diperbarui
 
 // isi dengan UID kartu kamu, lihat di Serial Monitor waktu kartu ditempel
 const byte KARTU_OK[][4] = {
@@ -117,27 +127,43 @@ uint8_t baca1(uint8_t reg) {
   return Wire.read();
 }
 
-// besar total percepatan tiga sumbu, dalam g
+// baca 14 byte sekaligus: accel XYZ, suhu, gyro XYZ. Hasil total percepatan lewat parameter g.
 bool bacaG(float &g) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x3B);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)6) != 6) return false;
-  uint8_t b[6];
-  for (int i = 0; i < 6; i++) b[i] = Wire.read();
-  float x = (int16_t)((b[0] << 8) | b[1]) / 8192.0;   // range +-4 g
-  float y = (int16_t)((b[2] << 8) | b[3]) / 8192.0;
-  float z = (int16_t)((b[4] << 8) | b[5]) / 8192.0;
-  g = sqrt(x * x + y * y + z * z);
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14) return false;
+  uint8_t b[14];
+  for (int i = 0; i < 14; i++) b[i] = Wire.read();
+
+  ax = (int16_t)((b[0] << 8) | b[1]) / 8192.0;     // range +-4 g
+  ay = (int16_t)((b[2] << 8) | b[3]) / 8192.0;
+  az = (int16_t)((b[4] << 8) | b[5]) / 8192.0;
+  suhuC = (int16_t)((b[6] << 8) | b[7]) / 333.87 + 21.0;
+  gx = (int16_t)((b[8] << 8) | b[9]) / 131.0;      // range +-250 derajat per detik
+  gy = (int16_t)((b[10] << 8) | b[11]) / 131.0;
+  gz = (int16_t)((b[12] << 8) | b[13]) / 131.0;
+
+  g = sqrt(ax * ax + ay * ay + az * az);
+  gTotal = g;
   return true;
 }
 
-// ---------- tampilan ----------
+// ---------- tampilan (portrait 128 x 160) ----------
+
+// cetak teks rata tengah secara horizontal
+void tengah(const char *t, int y, int size) {
+  tft.setTextSize(size);
+  int w = strlen(t) * 6 * size;
+  tft.setCursor((LEBAR_LAYAR - w) / 2, y);
+  tft.print(t);
+}
 
 void gambar(int s) {
   if (s == tampilan) return;
   tampilan = s;
   gateTampil = -1;   // tulisan gerbang digambar ulang setelah layar berganti
+  tUI = 0;           // angka sensor langsung digambar ulang
   const char *nama[] = {"AMAN", "GETARAN RINGAN", "GEMPA SEDANG", "GEMPA KUAT"};
   Serial.printf("Status: %s\n", nama[s]);
 
@@ -146,24 +172,46 @@ void gambar(int s) {
     bgSekarang = ST77XX_BLACK;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_GREEN, bgSekarang);
-    tft.setTextSize(3);  tft.setCursor(44, 36);  tft.print("AMAN");
-    tft.setTextSize(1);  tft.setCursor(29, 76);  tft.print("Tidak ada getaran");
+    tengah("AMAN", 4, 2);
+    tengah("Tidak ada getaran", 24, 1);
   } else if (s == S_GETAR) {
     bgSekarang = ST77XX_BLACK;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_YELLOW, bgSekarang);
-    tft.setTextSize(3);  tft.setCursor(17, 36);  tft.print("GETARAN");
-    tft.setTextSize(1);  tft.setCursor(20, 76);  tft.print("Ringan, belum gempa");
+    tengah("GETARAN", 4, 2);
+    tengah("Ringan, belum gempa", 24, 1);
   } else {
     bgSekarang = ST77XX_RED;
     tft.fillScreen(bgSekarang);
     tft.setTextColor(ST77XX_WHITE, bgSekarang);
-    tft.setTextSize(3);  tft.setCursor(17, 12);  tft.print("BENCANA");
-    tft.setCursor(35, 42);  tft.print("GEMPA");
-    tft.setTextSize(2);
-    if (s == S_SEDANG) { tft.setCursor(44, 80); tft.print("SEDANG"); }
-    else               { tft.setCursor(56, 80); tft.print("KUAT"); }
+    tengah("GEMPA", 4, 2);
+    tengah(s == S_SEDANG ? "Level SEDANG" : "Level KUAT", 24, 1);
   }
+
+  tft.drawFastHLine(0, 36, LEBAR_LAYAR, ST77XX_WHITE);
+  tft.drawFastHLine(0, 118, LEBAR_LAYAR, ST77XX_WHITE);
+}
+
+// semua angka MPU: accel XYZ, gyro XYZ, total, simpangan, suhu
+void updateUI(float simp) {
+  char buf[24];
+  tft.setTextSize(1);
+
+  tft.setTextColor(ST77XX_YELLOW, bgSekarang);
+  tft.setCursor(2, 40);   tft.print("ACCEL(g)");
+  tft.setCursor(68, 40);  tft.print("GYRO(dps)");
+
+  tft.setTextColor(ST77XX_WHITE, bgSekarang);
+  snprintf(buf, sizeof(buf), "X:%+.3f", ax);   tft.setCursor(2, 52);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Y:%+.3f", ay);   tft.setCursor(2, 62);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Z:%+.3f", az);   tft.setCursor(2, 72);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "X:%+6.1f", gx);  tft.setCursor(68, 52);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "Y:%+6.1f", gy);  tft.setCursor(68, 62);  tft.print(buf);
+  snprintf(buf, sizeof(buf), "Z:%+6.1f", gz);  tft.setCursor(68, 72);  tft.print(buf);
+
+  snprintf(buf, sizeof(buf), "Total   %.3f g ", gTotal);  tft.setCursor(2, 86);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Simpang %.3f g ", simp);    tft.setCursor(2, 96);   tft.print(buf);
+  snprintf(buf, sizeof(buf), "Suhu %5.1f C", suhuC);      tft.setCursor(2, 106);  tft.print(buf);
 }
 
 void gambarGerbang(int st) {
@@ -171,7 +219,7 @@ void gambarGerbang(int st) {
   gateTampil = st;
   tft.setTextSize(1);
   tft.setTextColor(ST77XX_WHITE, bgSekarang);
-  tft.setCursor(20, 98);
+  tft.setCursor(4, 124);
   if (st == 1)      tft.print("Gerbang: BUKA    ");
   else if (st == 2) tft.print("Kartu ditolak   ");
   else              tft.print("Gerbang: TUTUP  ");
@@ -306,13 +354,14 @@ void setup() {
   pinMode(BTN3, INPUT_PULLUP);
 
   tft.initR(INITR_BLACKTAB);   // kalau warna aneh, coba INITR_GREENTAB
-  tft.setRotation(1);
+  tft.setRotation(2);          // 0 = portrait, kalau terbalik atas-bawah ganti jadi 2
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextWrap(false);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
   tft.setTextSize(1);
   tft.setCursor(4, 4);
-  tft.print("Reset: ");
+  tft.print("Reset:");
+  tft.setCursor(4, 16);
   tft.print(alasanReset());
   Serial.println("TFT siap");
 
@@ -320,7 +369,7 @@ void setup() {
   rfid.PCD_Init();
   byte v = rfid.PCD_ReadRegister(MFRC522::VersionReg);
   Serial.printf("RC522 versi: 0x%02X (normal 0x91 atau 0x92)\n", v);
-  tft.setCursor(4, 20);
+  tft.setCursor(4, 32);
   tft.printf("RC522: 0x%02X", v);
 #else
   Serial.println("RFID dimatikan lewat PAKAI_RFID");
@@ -333,9 +382,11 @@ void setup() {
 
   uint8_t who = baca1(0x75);
   Serial.printf("MPU WHO_AM_I: 0x%02X\n", who);
+  tft.setCursor(4, 48);
+  tft.printf("MPU: 0x%02X", who);
   if (who == 0x00 || who == 0xFF) {
     tft.setTextColor(ST77XX_RED, ST77XX_BLACK);
-    tft.setCursor(4, 36);
+    tft.setCursor(4, 64);
     tft.print("MPU tidak terdeteksi");
     while (true) delay(1000);
   }
@@ -343,14 +394,15 @@ void setup() {
   tft.fillScreen(ST77XX_BLACK);
 
   tulis(0x1C, 0x08);   // accel +-4 g, cukup buat guncangan keras
+  tulis(0x1B, 0x00);   // gyro +-250 derajat per detik
   tulis(0x1A, 0x03);   // filter bawaan chip
   tulis(0x1D, 0x03);
 
   // kalibrasi 2 detik, sensor harus diam
   tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(20, 40);  tft.print("Kalibrasi 2 detik");
-  tft.setCursor(20, 56);  tft.print("Jangan digerakkan");
+  tft.setCursor(13, 70);  tft.print("Kalibrasi 2 detik");
+  tft.setCursor(13, 86);  tft.print("Jangan digerakkan");
   float total = 0;
   int n = 0;
   for (int i = 0; i < 200; i++) {
@@ -379,7 +431,7 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t tJendela = millis(), tUI = 0;
+  static uint32_t tJendela = millis();
   static float puncak = 0, terakhir = 0;
   static int hit = 0, tenang = 0, levelMax = 0;
   static bool gempa = false;
@@ -444,17 +496,12 @@ void loop() {
     if (gempaAktif) gambar((sim || levelMax >= 3) ? S_KUAT : S_SEDANG);
     else            gambar(getar ? S_GETAR : S_AMAN);
 
-    // buzzer: gempa = bunyi terus, getaran = putus-putus, tenang = mati
     modeBuzzer = gempaAktif ? 2 : (getar ? 1 : 0);
   }
 
-  // angka simpangan, diperbarui tiap 200 ms biar layar nggak berat
   if (millis() - tUI > 200 && tampilan >= 0) {
     tUI = millis();
-    tft.setTextSize(1);
-    tft.setTextColor(ST77XX_WHITE, bgSekarang);
-    tft.setCursor(20, 112);
-    tft.printf("Simpangan %.2f g  ", terakhir);
+    updateUI(terakhir);
   }
 
   delay(5);
